@@ -191,6 +191,19 @@ def parse_configs(main: Path, home: Path, extras=()) -> ConfigIndex:
     for extra in extras:
         if extra not in index.files:
             visit(extra, None)
+
+    # An alternate entry point can include the main config again. Keep parsing
+    # each inclusion because inherited Host/Match context can differ, then merge
+    # only identical observations of the same physical directive or profile.
+    index.references = list({
+        (ref.path, ref.source, ref.line, ref.hosts, ref.conditional, ref.option): ref
+        for ref in index.references
+    }.values())
+    index.profiles = list({
+        (profile.hosts, profile.source, profile.line, profile.conditional,
+         tuple((name, tuple(values)) for name, values in sorted(profile.values.items()))): profile
+        for profile in index.profiles
+    }.values())
     return index
 
 
@@ -587,7 +600,23 @@ def managed_profiles(text: str) -> list[dict]:
 
 
 def ask(label: str) -> str:
-    return input(clean(label) + " › ").strip()
+    # Importing readline enables editing for input(), including cursor keys and
+    # paste delimiters. Keep it optional for Python builds without this module.
+    try:
+        import readline
+    except ImportError:
+        pass
+    else:
+        backend = getattr(readline, "backend", "")
+        if backend == "readline" or (not backend and "libedit" not in (readline.__doc__ or "")):
+            readline.parse_and_bind("set enable-bracketed-paste on")
+        # Input history is unnecessary for configuration fields and confirmations.
+        readline.set_auto_history(False)
+    value = input(clean(label) + " › ").strip()
+    if "\x1b" in value:
+        raise ManagerError("Терминал передал управляющие последовательности вместо текста. "
+                           "Повторите ввод; для редактирования нужен модуль Python readline.")
+    return value
 
 
 def confirm(label: str) -> bool:

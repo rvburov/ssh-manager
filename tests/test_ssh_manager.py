@@ -2,12 +2,15 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -65,6 +68,37 @@ class ManagerTests(unittest.TestCase):
     def test_recursive_include_is_bounded(self):
         self.config.write_text("Include config\n")
         self.assertTrue(self.inventory().config.warnings)
+
+    def test_forwarding_editor_config_does_not_duplicate_bindings(self):
+        self.config.write_text("Host sample\n IdentityFile ~/.ssh/original\n")
+        (self.ssh / "config-editor").write_text("Include ~/.ssh/config\n")
+        inventory = self.inventory()
+        self.assertEqual(len(inventory.keys[0].references), 1)
+        self.assertEqual(len(inventory.config.references), 1)
+        self.assertEqual(len(inventory.config.profiles), 1)
+
+    def test_repeated_include_preserves_distinct_inherited_hosts(self):
+        (self.ssh / "identity.conf").write_text("IdentityFile ~/.ssh/original\n")
+        self.config.write_text("Host first\n Include identity.conf\n"
+                               "Host second\n Include identity.conf\n")
+        refs = self.inventory().keys[0].references
+        self.assertEqual(len(refs), 2)
+        self.assertEqual({ref.hosts for ref in refs}, {("first",), ("second",)})
+        self.assertTrue(all(ref.conditional for ref in refs))
+
+    def test_distinct_reference_lines_are_not_deduplicated(self):
+        self.config.write_text("Host sample\n IdentityFile ~/.ssh/original\n"
+                               " IdentityFile ~/.ssh/original\n")
+        refs = self.inventory().keys[0].references
+        self.assertEqual([ref.line for ref in refs], [2, 3])
+
+    def test_deduplication_preserves_conditional_context(self):
+        included = self.ssh / "hosts.conf"
+        included.write_text("Host sample\n IdentityFile ~/.ssh/original\n")
+        self.config.write_text("Include hosts.conf\nHost gate\n Include hosts.conf\n")
+        refs = self.inventory().keys[0].references
+        self.assertEqual(len(refs), 2)
+        self.assertEqual({ref.conditional for ref in refs}, {False, True})
 
     def test_unknown_match_is_reported_without_execution(self):
         marker = self.home / "must-not-exist"
@@ -212,6 +246,84 @@ class ManagerTests(unittest.TestCase):
         self.assertIsNone(kwargs["stdin"])
         self.assertFalse(kwargs["capture_output"])
         self.assertNotIn("shell", kwargs)
+
+
+@unittest.skipUnless(os.name == "posix" and importlib.util.find_spec("readline"),
+                     "A POSIX terminal and readline are required")
+class TerminalInputTests(unittest.TestCase):
+    def terminal_result(self, expression, steps):
+        import pty
+        master, slave = pty.openpty()
+        script = str(Path(__file__).resolve().parents[1] / "ssh-manager.py")
+        program = ("import runpy,json,termios; "
+                   "m=runpy.run_path(" + repr(script) + "); "
+                   "before=termios.tcgetattr(0); "
+                   "result=" + expression + "; "
+                   # macOS may set PENDIN to request redisplay of pending input.
+                   "after=termios.tcgetattr(0); "
+                   "before[3]&=~getattr(termios,'PENDIN',0); "
+                   "after[3]&=~getattr(termios,'PENDIN',0); "
+                   "print('INPUT_RESULT='+json.dumps({'value':result,"
+                   "'terminal_restored':after==before})); "
+                   "print('INPUT_DONE')")
+        with tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home, TERM="xterm-256color", INPUTRC="/dev/null")
+            child = subprocess.Popen([sys.executable, "-u", "-c", program],
+                                     stdin=slave, stdout=slave, stderr=slave, env=env)
+            os.close(slave)
+            def read_until(marker):
+                output = bytearray()
+                deadline = time.monotonic() + 5
+                while marker not in output and time.monotonic() < deadline:
+                    if select.select([master], [], [], .1)[0]:
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                self.assertIn(marker, output, bytes(output))
+                return output.decode("utf-8", errors="replace")
+            try:
+                for prompt, payload in steps:
+                    read_until(prompt.encode("utf-8"))
+                    os.write(master, payload)
+                output = read_until(b"INPUT_DONE")
+                child.wait(timeout=5)
+                self.assertEqual(child.returncode, 0, output)
+                result = json.loads(output.split("INPUT_RESULT=", 1)[1].splitlines()[0])
+                self.assertTrue(result["terminal_restored"], result)
+                return result["value"]
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                os.close(master)
+
+    def test_prompt_edits_with_left_and_right_arrows(self):
+        value = self.terminal_result("m['ask']('Text')", [
+            ("Text › ", b"abc\x1b[DX\x1b[CY\r")])
+        self.assertEqual(value, "abXcY")
+
+    def test_prompt_accepts_bracketed_paste_without_markers(self):
+        value = self.terminal_result("m['ask']('Text')", [
+            ("Text › ", b"\x1b[200~sample@example.com\x1b[201~\r")])
+        self.assertEqual(value, "sample@example.com")
+
+    def test_prompt_edits_unicode_without_corrupting_input(self):
+        value = self.terminal_result("m['ask']('Text')", [
+            ("Text › ", "github.coьm".encode("utf-8") + b"\x1b[D\x1b[D\x1b[3~\r")])
+        self.assertEqual(value, "github.com")
+
+    def test_menu_and_prompt_handle_mode_transitions(self):
+        value = self.terminal_result(
+            "[m['choose']('Menu', ['First', 'Second']), m['ask']('Text'), "
+            "m['choose']('Again', ['First', 'Second'])]", [
+                ("Выбор › ", b"\x1b[B\r"),
+                ("Text › ", b"\x1b[200~sample\x1b[201~\x1b[A\x1b[B\r"),
+                ("Выбор › ", b"0\r")])
+        self.assertEqual(value, [0, "sample", None])
 
 
 if __name__ == "__main__":
