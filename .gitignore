@@ -1,0 +1,21 @@
+# Runtime data and credentials belong outside this checkout.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.pub
+id_rsa*
+id_ed25519*
+.ssh/
+ssh-manager-backups/
+ssh-manager-trash/
+settings.json
+inventory*.json
+report*.json
+*.swp
+*~
