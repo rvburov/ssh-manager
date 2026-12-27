@@ -16,7 +16,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 VERSION = "0.1.0"
@@ -34,8 +35,106 @@ def clean(value) -> str:
     return "".join(c if c.isprintable() or c in "\n\t" else "?" for c in str(value))
 
 
-def say(value=""):
-    print(clean(value), flush=True)
+# Herdr Graphite: RGB, nearest xterm-256 colour and basic ANSI.
+GRAPHITE = {
+    "title":   ("38;2;210;212;217", "38;5;252", "37"),
+    "muted":   ("38;2;152;153;155", "38;5;246", "90"),
+    "group":   ("38;2;181;162;206", "38;5;146", "35"),
+    "command": ("38;2;140;189;195", "38;5;109", "36"),
+    "ok":      ("38;2;166;189;145", "38;5;144", "32"),
+    "warning": ("38;2;216;190;135", "38;5;180", "33"),
+    "error":   ("38;2;220;140;149", "38;5;174", "31"),
+}
+LESSONS = ("Выключено", "Краткие подсказки в меню",
+           "Подсказки и последовательность команд", "Фактические команды и коды завершения")
+DEFAULT_MODE = 3
+
+
+@dataclass(frozen=True)
+class Display:
+    home: Path | None = None
+    mode: int = 1
+    palette: int | None = None
+
+
+# Scope the menu and its subprocess diagnostics to this invocation only.
+display = ContextVar("display", default=Display())
+
+
+def palette() -> int | None:
+    term = os.environ.get("TERM", "").lower()
+    if not sys.stdout.isatty() or term == "dumb":
+        return None
+    if (os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
+            or term.endswith(("-direct", "-truecolor")) or os.environ.get("WT_SESSION")
+            or os.environ.get("TERM_PROGRAM", "").lower() in {"herdr", "herdr-app"}):
+        return 0
+    return 1 if "256color" in term else 2
+
+
+def colored(value, style="") -> str:
+    text = clean(value)
+    index = display.get().palette
+    if not style or index is None:
+        return text
+    return f"\033[{GRAPHITE[style][index]}m{text}\033[0m"
+
+
+def say(value="", style=""):
+    print(colored(value, style), flush=True)
+
+
+def success(value):
+    say("✓ " + value, "ok")
+
+
+def command_text(args: list[str], *, editor=False) -> str:
+    """Render a separate, redacted copy. Never use this string for execution."""
+    home = display.get().home
+
+    def word(value):
+        value = clean(value).replace("\n", "?").replace("\t", "?")
+        if home and value.startswith(str(home) + os.sep):
+            return "~/" + shlex.quote(value[len(str(home)) + 1:])
+        return shlex.quote(value)
+
+    if editor:
+        # VISUAL/EDITOR can include arbitrary commands or sensitive arguments.
+        options = " ‹параметры скрыты›" if len(args) > 2 else ""
+        return f"{word(args[0])}{options} {word(args[-1])}"
+    words = []
+    hidden = None
+    for arg in args:
+        if hidden:
+            words.append(hidden)
+            hidden = None
+        elif arg in {"-C", "-N", "-P"}:
+            words.append(arg)
+            hidden = "‹комментарий›" if arg == "-C" else "‹скрыто›"
+        elif arg.startswith(("-C", "-N", "-P")):
+            words.append(arg[:2] + "‹скрыто›")
+        else:
+            words.append(word(arg))
+    return " ".join(words)
+
+
+def explain(description: str, args=None, *, editor=False):
+    mode = display.get().mode
+    if mode >= 3:
+        say("  → " + description, "muted")
+        if mode == 3 and args:
+            say("    $ " + command_text(args, editor=editor), "command")
+
+
+def run_command(args: list[str], *, editor=False, **kwargs):
+    trace = display.get().mode == 4
+    if trace:
+        say("  $ " + command_text(args, editor=editor), "command")
+    result = subprocess.run(args, **kwargs)
+    if trace:
+        code = result.returncode
+        say(f"    {'✓' if code == 0 else '!'} Код завершения {code}", "ok" if code == 0 else "warning")
+    return result
 
 
 def read_text(path: Path) -> str:
@@ -77,16 +176,16 @@ def expanded(value: str, home: Path) -> Path | None:
     return Path(os.path.abspath(path if path.is_absolute() else home / path))
 
 
-def native(args: list[str], *, interactive=False, allowed=(0,)) -> subprocess.CompletedProcess:
+def native(args: list[str], *, interactive=False, allowed=(0,), editor=False) -> subprocess.CompletedProcess:
     executable = shutil.which(args[0])
     if not executable:
         raise ManagerError(f"Не найдена программа {args[0]}. Установите OpenSSH.")
     env = os.environ.copy()
     if not interactive:
         env["SSH_ASKPASS_REQUIRE"] = "never"
-    result = subprocess.run([executable, *args[1:]], env=env, text=True,
-                            stdin=None if interactive else subprocess.DEVNULL,
-                            capture_output=not interactive)
+    result = run_command([executable, *args[1:]], editor=editor, env=env, text=True,
+                         stdin=None if interactive else subprocess.DEVNULL,
+                         capture_output=not interactive)
     if result.returncode not in allowed:
         detail = (result.stderr or "").strip() if not interactive else ""
         raise ManagerError(f"{args[0]} не завершил операцию. {clean(detail)[:800]}")
@@ -232,8 +331,12 @@ class Key:
     warnings: list[str] = field(default_factory=list)
 
 
+def fingerprint_args(path: Path) -> list[str]:
+    return ["ssh-keygen", "-l", "-E", "sha256", "-f", str(path)]
+
+
 def fingerprint(path: Path) -> tuple[str, str]:
-    result = native(["ssh-keygen", "-l", "-E", "sha256", "-f", str(path)], allowed=(0, 1, 255))
+    result = native(fingerprint_args(path), allowed=(0, 1, 255))
     values = (result.stdout or "").strip().split()
     if result.returncode != 0 or len(values) < 2:
         return "", ""
@@ -388,8 +491,11 @@ def validate_text(text: str):
 
 def preview(path: Path, old: str, new: str):
     say(f"\nИзменения файла {path}")
-    say("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
-                                   fromfile="до", tofile="после")) or "Изменений нет.")
+    if old == new:
+        say("Изменений нет.", "muted")
+        return
+    for line in difflib.unified_diff(old.splitlines(True), new.splitlines(True), fromfile="до", tofile="после"):
+        say(line.rstrip("\r\n"), {"+": "ok", "-": "error", "@": "command"}.get(line[:1], ""))
 
 
 def rename_key(key: Key, name: str, inventory: Inventory, home: Path) -> Path:
@@ -421,8 +527,8 @@ def rename_key(key: Key, name: str, inventory: Inventory, home: Path) -> Path:
         original = lines[ref.line - 1]
         indent = original[:len(original) - len(original.lstrip())]
         ending = "\n" if original.endswith("\n") else ""
-        original_tokens = tokens(original)
-        if len(original_tokens) < 2 or expanded(original_tokens[1], home) != ref.path:
+        original_directive = tokens(original)
+        if len(original_directive) < 2 or expanded(original_directive[1], home) != ref.path:
             raise ManagerError("Ссылка на ключ изменилась. Повторите поиск.")
         quoted, escaped, comment = False, False, ""
         for position, char in enumerate(original):
@@ -466,6 +572,13 @@ def rename_key(key: Key, name: str, inventory: Inventory, home: Path) -> Path:
     return target
 
 
+def generation_args(path: Path, algorithm: str, comment: str) -> list[str]:
+    args = ["ssh-keygen", "-t", algorithm]
+    if algorithm == "rsa":
+        args += ["-b", "4096"]
+    return [*args, "-f", str(path), "-C", comment]
+
+
 def create_key(folder: Path, name: str, algorithm: str, comment: str) -> Path:
     name = key_name(name)
     if algorithm not in {"ed25519", "rsa"}:
@@ -477,10 +590,7 @@ def create_key(folder: Path, name: str, algorithm: str, comment: str) -> Path:
     # OpenSSH reads passphrases directly from the terminal. Python never receives them.
     with tempfile.TemporaryDirectory(prefix=".ssh-manager-new-", dir=folder) as temp:
         staged = Path(temp) / "key"
-        args = ["ssh-keygen", "-t", algorithm, "-f", str(staged), "-C", comment]
-        if algorithm == "rsa":
-            args += ["-b", "4096"]
-        native(args, interactive=True)
+        native(generation_args(staged, algorithm, comment), interactive=True)
         installed = []
         try:
             for suffix in ("", ".pub"):
@@ -620,16 +730,30 @@ def ask(label: str) -> str:
 
 
 def confirm(label: str) -> bool:
-    say("\n" + label)
+    say("\n" + label, "warning")
     return ask("Введите «да», Enter — отмена").casefold() in {"да", "yes"}
 
 
-def choose(title: str, rows: list[str]) -> int | None:
-    say("\n" + title)
+def choose(title: str, rows: list[str], *, hints=None, groups=None, danger=(), main=False) -> int | None:
+    width = min(80, shutil.get_terminal_size().columns)
+    say("\n" + title + "  " + "─" * max(0, width - len(title) - 3), "title")
+    hints = hints if display.get().mode >= 2 and hints else {}
+    pad = max(map(len, rows), default=0)
     for number, row in enumerate(rows, 1):
-        say(f" {number:>2}. {row}")
-    say("  0. Назад / выход    ↑↓ выбрать, Enter открыть")
-    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.name == "nt" or os.environ.get("TERM") == "dumb":
+        if groups and number in groups:
+            say("\n  " + groups[number], "group")
+        line = colored(f" {number:>2}. {row}", "error" if number in danger else "")
+        if number in hints:
+            hint = f"({hints[number]})"
+            gap = " " * (pad + 2 - len(row)) if pad + 7 + len(hint) < width else " "
+            if len(row) + 6 + len(hint) >= width:
+                gap = "\n     "
+            line += gap + colored(hint, "command")
+        print(line, flush=True)
+    back = "Выход" if main else "Назад"
+    say(f"  0. {back}  (Enter)     ↑↓ выбрать, Enter открыть", "muted")
+    if (not sys.stdin.isatty() or not sys.stdout.isatty() or os.name == "nt"
+            or os.environ.get("TERM", "").lower() == "dumb"):
         answer = ask("Выбор")
         return int(answer) - 1 if answer.isdecimal() and 1 <= int(answer) <= len(rows) else None
     import select
@@ -678,7 +802,7 @@ def choose(title: str, rows: list[str]) -> int | None:
 
 def pick_key(inventory: Inventory) -> Key | None:
     if not inventory.keys:
-        say("Приватные ключи в проверенных расположениях не найдены.")
+        say("Приватные ключи в проверенных расположениях не найдены.", "warning")
         return None
     index = choose("КЛЮЧИ", [f"{key.path.name} — {key.path}" for key in inventory.keys])
     return inventory.keys[index] if index is not None else None
@@ -695,38 +819,50 @@ def public_text(key: Key) -> str:
     return text + "\n"
 
 
-def clipboard(text: str):
+def clipboard_args() -> list[str] | None:
     if sys.platform == "darwin" and shutil.which("pbcopy"):
-        args = ["pbcopy"]
+        return ["pbcopy"]
     elif shutil.which("wl-copy"):
-        args = ["wl-copy"]
+        return ["wl-copy"]
     elif shutil.which("xclip"):
-        args = ["xclip", "-selection", "clipboard"]
-    else:
+        return ["xclip", "-selection", "clipboard"]
+    return None
+
+
+def clipboard(text: str):
+    args = clipboard_args()
+    if not args:
         raise ManagerError("Команда буфера обмена не найдена. Используйте показ публичного ключа.")
-    subprocess.run(args, input=text, text=True, check=True)
+    explain("Передать публичную часть в буфер обмена через стандартный ввод.", args)
+    if run_command(args, input=text, text=True).returncode:
+        raise ManagerError("Не удалось скопировать публичный ключ.")
 
 
 class App:
-    def __init__(self, home: Path, roots=()):
+    def __init__(self, home: Path, roots=(), *, interactive=False):
         self.home = home
         self.ssh = home / ".ssh"
         self.settings_path = home / ".config" / "ssh-manager" / "settings.json"
-        self.saved_roots = []
-        if self.settings_path.exists():
-            data = json.loads(read_text(self.settings_path))
-            values = data.get("search_roots", [])
-            if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
-                raise ManagerError("Некорректные сохранённые папки поиска.")
-            self.saved_roots = values
+        self.settings_text = read_text(self.settings_path) if self.settings_path.exists() else None
+        self.settings = json.loads(self.settings_text) if self.settings_text is not None else {}
+        if not isinstance(self.settings, dict):
+            raise ManagerError("Неверный формат settings.json.")
+        self.saved_roots = self.settings.get("search_roots", [])
+        if not isinstance(self.saved_roots, list) or any(not isinstance(item, str) for item in self.saved_roots):
+            raise ManagerError("Некорректные сохранённые папки поиска.")
+        self.mode = self.settings.get("learning_mode", DEFAULT_MODE)
+        if type(self.mode) is not int or not 1 <= self.mode <= len(LESSONS):
+            raise ManagerError("В settings.json для learning_mode нужен номер от 1 до 4.")
         self.extra_roots = [Path(item).expanduser().absolute() for item in roots]
+        if interactive:
+            display.set(replace(display.get(), mode=self.mode))
         self.refresh()
 
     def refresh(self):
         self.inventory = scan(self.home, [*self.extra_roots, *map(Path, self.saved_roots)])
 
     def overview(self):
-        say("\nssh-manager · " + VERSION)
+        say("\nssh-manager · " + VERSION, "title")
         say("Где выполнялся поиск")
         for root in self.inventory.roots:
             say(f"  {root}")
@@ -737,10 +873,14 @@ class App:
         say(f"Найдено приватных ключей: {len(self.inventory.keys)}")
         say(f"Публичных файлов без найденной пары: {len(self.inventory.public_only)}")
         for warning in self.inventory.warnings:
-            say("  ! " + warning)
-        say("Сканирование читает локальные файлы, без подключения к серверам.")
+            say("  ! " + warning, "warning")
+        say("Сканирование читает локальные файлы, без подключения к серверам.", "muted")
 
     def show_keys(self):
+        if self.inventory.keys and display.get().mode == 3:
+            explain("При поиске проверяем отпечатки. Пример для первого ключа.",
+                    fingerprint_args(self.inventory.keys[0].path))
+            explain("Привязки взяты из IdentityFile и CertificateFile в прочитанных конфигах.")
         for number, key in enumerate(self.inventory.keys, 1):
             say(f"\n{number}. {key.path}")
             say(f"   {key.algorithm or 'Тип не определён'}  {key.fingerprint or 'Отпечаток недоступен'}")
@@ -751,7 +891,7 @@ class App:
                 say(f"   Host {' '.join(ref.hosts)} · {ref.source}:{ref.line}" +
                     (" · условная секция" if ref.conditional else ""))
             for warning in key.warnings:
-                say("   ! " + warning)
+                say("   ! " + warning, "warning")
         for path in self.inventory.public_only:
             say(f"\nПубличный файл без найденного приватного ключа: {path}")
         say("\nПоказаны ссылки из конфигов. Разрешение ключа на сервере проверяется отдельно.")
@@ -767,93 +907,124 @@ class App:
                    "Восстановить публичный файл .pub", "Добавить ключ в SSH-агент",
                    "Убрать ключ из SSH-агента", "Установить права 600",
                    "Удалить ключ с возможностью восстановления"]
-        selected = choose("УПРАВЛЕНИЕ КЛЮЧОМ", options)
+        hints = {3: "ssh-keygen -p", 4: "ssh-keygen -c", 6: "ssh-keygen -y",
+                 7: "ssh-add", 8: "ssh-add -d", 9: "аналог chmod 600", 10: "локальный резерв"}
+        copy = clipboard_args()
+        if copy:
+            hints[2] = copy[0]
+        selected = choose("УПРАВЛЕНИЕ КЛЮЧОМ", options, hints=hints, danger=(10,),
+                          groups={1: "ПРОСМОТР", 3: "ИЗМЕНЕНИЕ", 7: "SSH-АГЕНТ", 9: "БЕЗОПАСНОСТЬ"})
         if selected is None:
             return
         if selected == 0:
+            explain("Прочитать и показать только публичную часть из файла .pub.")
             say(public_text(key))
         elif selected == 1:
             clipboard(public_text(key))
-            say("Публичный ключ скопирован.")
+            success("Публичный ключ скопирован.")
         elif selected == 2:
             regular(key.path)
-            say("OpenSSH запросит старую фразу и новую дважды. Пустая новая фраза снимает защиту.")
+            args = ["ssh-keygen", "-p", "-f", str(key.path)]
+            explain("Изменить защиту выбранного файла с сохранением самого ключа.", args)
+            say("OpenSSH запросит старую фразу и новую дважды. Пустая новая фраза снимает защиту.", "warning")
             say("Скрипт не получает и не сохраняет парольные фразы.")
             if confirm("Изменить парольную фразу выбранного ключа?"):
-                native(["ssh-keygen", "-p", "-f", str(key.path)], interactive=True)
-                say("Парольная фраза изменена. Сохранённая фраза в macOS Keychain может требовать обновления.")
+                native(args, interactive=True)
+                success("Парольная фраза изменена. Сохранённая фраза в macOS Keychain может требовать обновления.")
         elif selected == 3:
             comment = ask("Новый комментарий")
             if any(not c.isprintable() for c in comment):
                 raise ManagerError("Недопустимый комментарий.")
-            if confirm(f"Изменить комментарий на «{comment}»?"):
+            args = ["ssh-keygen", "-c", "-C", comment, "-f", str(key.path)]
+            explain("Записать новый комментарий в пару ключей. Значение после -C скрыто.", args)
+            if confirm("Изменить комментарий выбранного ключа?"):
                 regular(key.path)
-                native(["ssh-keygen", "-c", "-C", comment, "-f", str(key.path)], interactive=True)
+                native(args, interactive=True)
+                success("Комментарий изменён.")
         elif selected == 4:
             name = key_name(ask("Новое имя файла без .pub"))
+            explain("Python сохранит копии затронутых конфигов, переименует файлы и обновит ссылки.")
             say(f"{key.path} → {key.path.with_name(name)}")
             for ref in key.references:
-                say(f"Обновление IdentityFile: {ref.source}:{ref.line}")
+                say(f"Обновление {ref.option}: {ref.source}:{ref.line}")
             say("Публичный файл и сертификат с тем же именем также переименуются, если найдены.")
             say("Пути в произвольных скриптах, редакторах и Keychain нужно проверить отдельно.")
             if confirm("Переименовать и обновить найденные конфиги с резервной копией?"):
                 target = rename_key(key, name, self.inventory, self.home)
-                say(f"Переименовано: {target}")
+                success(f"Переименовано: {target}")
         elif selected == 5:
             target = Path(str(key.path) + ".pub")
             old = read_text(target) if target.exists() else None
+            args = ["ssh-keygen", "-y", "-f", str(key.path)]
+            explain("Получить публичную часть из приватного ключа.", args)
+            explain("Проверить формат и записать результат в файл .pub.")
             if confirm(f"Восстановить публичную часть в {target}?"):
                 regular(key.path)
                 program = shutil.which("ssh-keygen")
                 if not program:
                     raise ManagerError("OpenSSH не найден.")
-                result = subprocess.run([program, "-y", "-f", str(key.path)],
-                                        stdout=subprocess.PIPE, text=True)
+                result = run_command([program, *args[1:]], stdout=subprocess.PIPE, text=True)
                 if result.returncode != 0:
                     raise ManagerError("Публичная часть не получена.")
                 new = result.stdout.strip() + "\n"
                 if not new.startswith(("ssh-", "ecdsa-", "sk-")):
                     raise ManagerError("OpenSSH вернул неизвестный формат.")
                 atomic_text(target, new, expected=old, mode=0o644)
-                say("Публичный файл сохранён.")
+                success("Публичный файл сохранён.")
         elif selected == 6:
+            args = ["ssh-add", str(key.path)]
+            explain("Загрузить ключ в агент, чтобы использовать его при подключениях.", args)
             if confirm("Добавить выбранный ключ в текущий SSH-агент?"):
-                native(["ssh-add", str(key.path)], interactive=True)
+                native(args, interactive=True)
+                success("Ключ добавлен в SSH-агент.")
         elif selected == 7:
             if not key.public:
                 raise ManagerError("Для удаления из агента нужен публичный файл.")
+            args = ["ssh-add", "-d", str(key.public)]
+            explain("По публичной части найти и убрать ключ из памяти агента.", args)
             if confirm("Убрать выбранный ключ из агента, сохранив файл на диске?"):
-                native(["ssh-add", "-d", str(key.public)], interactive=True)
+                native(args, interactive=True)
+                success("Ключ убран из SSH-агента. Файлы сохранены.")
         elif selected == 8:
             if os.name == "nt":
                 raise ManagerError("На Windows права нужно задавать через ACL.")
+            explain("Python выполнит аналог chmod 600. Только владелец сможет читать и менять файл.")
             if confirm(f"Установить доступ только владельцу для {key.path}?"):
                 regular(key.path)
                 key.path.chmod(0o600)
+                success("Установлены права 600.")
         elif selected == 9:
             for ref in key.references:
-                say(f"! Перестанет находиться ключ для Host {' '.join(ref.hosts)} в {ref.source}")
-            say("Ключ будет перемещён в локальный резерв. На серверах и GitHub он останется разрешён.")
+                say(f"! Перестанет находиться ключ для Host {' '.join(ref.hosts)} в {ref.source}", "warning")
+            explain("Python запишет исходные пути и переместит файлы в ~/.ssh/ssh-manager-trash.")
+            say("Ключ будет перемещён в локальный резерв. На серверах и GitHub он останется разрешён.", "warning")
             say("Загруженная копия в SSH-агенте также может продолжать работать.")
             if ask(f"Для удаления введите имя {key.path.name}") == key.path.name:
                 location = archive_key(key, self.home)
-                say(f"Файлы перемещены: {location}")
+                success(f"Файлы перемещены: {location}")
         self.refresh()
 
     def new_key(self):
         name = key_name(ask("Имя нового файла, например vps_192.0.2.10"))
-        selected = choose("ТИП КЛЮЧА", ["Ed25519", "RSA 4096 для совместимости"])
+        selected = choose("ТИП КЛЮЧА", ["Ed25519", "RSA 4096 для совместимости"],
+                          hints={1: "ssh-keygen -t ed25519", 2: "ssh-keygen -t rsa -b 4096"})
         if selected is None:
             return
         comment = ask("Комментарий, например назначение или email")
-        say(f"Пара файлов будет создана в {self.ssh}. OpenSSH запросит парольную фразу.")
+        algorithm = "ed25519" if selected == 0 else "rsa"
+        if display.get().mode == 3:
+            explain("Пример с конечным именем файла. Комментарий скрыт.",
+                    generation_args(self.ssh / name, algorithm, comment))
+        explain("Сначала OpenSSH создаст пару во временной папке. Python установит оба файла без перезаписи.")
+        say(f"Новый ключ — {self.ssh / name}. OpenSSH запросит парольную фразу.")
         if confirm("Создать новый ключ?"):
-            path = create_key(self.ssh, name, "ed25519" if selected == 0 else "rsa", comment)
-            say(f"Ключ создан: {path}")
+            path = create_key(self.ssh, name, algorithm, comment)
+            success(f"Ключ создан: {path}")
             say("Чтобы сервер принимал его, установите публичную часть отдельно.")
             self.refresh()
 
     def profiles(self):
+        explain("Показать секции Host из прочитанных конфигов и Include без подключения к серверам.")
         for profile in self.inventory.config.profiles:
             say(f"\nHost {' '.join(profile.hosts)} · {profile.source}:{profile.line}")
             for option in ("hostname", "user", "port", "identityfile", "identityagent"):
@@ -867,7 +1038,8 @@ class App:
     def config_menu(self):
         selected = choose("SSH-КОНФИГ", ["Посмотреть конфиг", "Создать / изменить подключение",
                           "Удалить подключение менеджера", "Редактировать конфиг в текстовом редакторе",
-                          "Посмотреть резервные копии"])
+                          "Посмотреть резервные копии"], danger=(3,),
+                          hints={4: "VISUAL / EDITOR", 5: "ssh-manager-backups"})
         if selected is None:
             return
         main = self.ssh / "config"
@@ -881,6 +1053,7 @@ class App:
             path = files[choice]
             old = read_text(path) if path.exists() else None
             if selected == 0:
+                explain("Показать исходный текст файла. Директивы SSH не выполняются.")
                 say(f"\n{path}\n" + (old or "(пустой файл)"))
                 return
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
@@ -890,14 +1063,17 @@ class App:
             with tempfile.TemporaryDirectory(prefix="ssh-manager-editor-") as folder:
                 candidate = Path(folder) / "config"
                 atomic_text(candidate, old or "", expected=None)
-                native([*args, str(candidate)], interactive=True)
+                command = [*args, str(candidate)]
+                explain("Открыть временную копию. После закрытия редактора сравнить её с исходной.",
+                        command, editor=True)
+                native(command, interactive=True, editor=True)
                 new = read_text(candidate)
             validate_text(new)
             preview(path, old or "", new)
             say("Проверена структура текста. Полную семантику директив проверяет OpenSSH при подключении.")
             if new != (old or "") and confirm("Сохранить с резервной копией исходного файла?"):
                 backup = write_config(path, new, self.home, old)
-                say(f"Сохранено. Резерв: {backup or 'новый файл'}")
+                success(f"Сохранено. Резерв: {backup or 'новый файл'}")
         elif selected in {1, 2}:
             old = read_text(main) if main.exists() else None
             rows = managed_profiles(old or "")
@@ -921,13 +1097,15 @@ class App:
                     rows[rows.index(existing)] = row
                 else:
                     rows.append(row)
+            explain("Сравнить блоки Host. При сохранении Python создаст резерв существующего файла.")
             new = managed_text(old or "", rows)
             preview(main, old or "", new)
             say("Найденные существующие секции сохраняются. Общие IdentityFile могут добавлять другие ключи.")
             if confirm("Сохранить настройки подключений?"):
                 backup = write_config(main, new, self.home, old)
-                say(f"Конфиг сохранён. Резерв: {backup or 'новый файл'}")
+                success(f"Конфиг сохранён. Резерв: {backup or 'новый файл'}")
         elif selected == 4:
+            explain("Найти копии SSH-конфигов в локальной папке резервов.")
             base = self.ssh / "ssh-manager-backups"
             for path in sorted(base.glob("*/*")):
                 if path.name != "source.json":
@@ -937,13 +1115,16 @@ class App:
 
     def agent(self):
         say("Агент использует сокет из SSH_AUTH_SOCK. Папку agent не нужно задавать как IdentityFile.")
-        result = native(["ssh-add", "-l"], allowed=(0, 1, 2))
+        args = ["ssh-add", "-l"]
+        explain("Запросить отпечатки ключей, загруженных в текущий SSH-агент.", args)
+        result = native(args, allowed=(0, 1, 2))
         if result.returncode == 2:
-            say("SSH-агент недоступен в текущем окружении.")
+            say("SSH-агент недоступен в текущем окружении.", "warning")
         else:
             say(result.stdout or result.stderr or "В агенте нет ключей.")
 
     def files(self):
+        explain("Python читает тип и права каждого объекта на верхнем уровне папки .ssh.")
         if not self.ssh.is_dir():
             say("Папка .ssh пока отсутствует.")
             return
@@ -969,7 +1150,7 @@ class App:
 
     def search_settings(self):
         selected = choose("ПОИСК", ["Добавить папку и найти ключи", "Убрать дополнительную папку",
-                                   "Повторить поиск"])
+                                   "Повторить поиск"], hints={3: "ssh-keygen -l"})
         if selected is None:
             return
         if selected == 0:
@@ -978,20 +1159,33 @@ class App:
                 raise ManagerError("Такой папки нет.")
             say("Обход без перехода по ссылкам. Кеши, Git-базы и резерв ключей исключены.")
             if confirm(f"Искать в {path} и сохранить эту папку для следующих запусков?"):
-                self.saved_roots = list(dict.fromkeys([*self.saved_roots, str(path)]))
-                self.save_settings()
+                self.save_settings(search_roots=list(dict.fromkeys([*self.saved_roots, str(path)])))
         elif selected == 1:
             choice = choose("СОХРАНЁННЫЕ ПАПКИ", self.saved_roots)
             if choice is not None and confirm("Убрать папку из поиска, не удаляя файлы?"):
-                self.saved_roots.pop(choice)
-                self.save_settings()
+                self.save_settings(search_roots=self.saved_roots[:choice] + self.saved_roots[choice + 1:])
+        explain("Заново прочитать конфиги, найти файлы ключей и проверить отпечатки через ssh-keygen -l.")
         self.refresh()
         self.overview()
 
-    def save_settings(self):
-        old = read_text(self.settings_path) if self.settings_path.exists() else None
-        atomic_text(self.settings_path, json.dumps({"search_roots": self.saved_roots},
-                    ensure_ascii=False, indent=2) + "\n", expected=old)
+    def save_settings(self, **changes):
+        settings = {**self.settings, **changes}
+        text = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
+        atomic_text(self.settings_path, text, expected=self.settings_text)
+        self.settings_text = text
+        self.settings = settings
+        self.saved_roots = settings.get("search_roots", [])
+        self.mode = settings.get("learning_mode", DEFAULT_MODE)
+
+    def learning_menu(self):
+        rows = [text + ("  ✓" if i == self.mode else "") for i, text in enumerate(LESSONS, 1)]
+        say("\nВыбор сохранится на этом компьютере. В режиме 4 видны пути к файлам.", "muted")
+        selected = choose("ОБУЧАЮЩИЙ РЕЖИМ", rows)
+        if selected is None or selected + 1 == self.mode:
+            return
+        self.save_settings(learning_mode=selected + 1)
+        display.set(replace(display.get(), mode=self.mode))
+        success(f"Сохранён режим {self.mode} · {LESSONS[selected]}")
 
     def trash(self):
         base = self.ssh / "ssh-manager-trash"
@@ -1003,47 +1197,57 @@ class App:
         entries = json.loads(read_text(folder / "manifest.json"))
         for entry in entries:
             say(f"{entry['stored']} → {entry['source']}")
-        action = choose("ДЕЙСТВИЕ", ["Восстановить файлы", "Удалить резерв окончательно"])
+        explain("Исходные пути взяты из manifest.json выбранного резерва.")
+        action = choose("ДЕЙСТВИЕ", ["Восстановить файлы", "Удалить резерв окончательно"], danger=(2,))
         if action == 0 and confirm("Восстановить в исходные места без перезаписи существующих файлов?"):
             restore_key(folder)
-            say("Файлы восстановлены.")
+            success("Файлы восстановлены.")
         elif action == 1:
-            say("Удаление локальной копии не отзывает ключ на серверах или в SSH-агенте.")
+            explain("Python удалит выбранную папку резерва вместе со всеми её файлами.")
+            say("Удаление локальной копии не отзывает ключ на серверах или в SSH-агенте.", "error")
             if ask(f"Для окончательного удаления введите {folder.name}") == folder.name:
                 if folder.is_symlink() or folder.parent != base:
                     raise ManagerError("Некорректная папка.")
                 shutil.rmtree(folder)
-                say("Локальный резерв удалён. Это не гарантирует стирания с SSD или из системных резервов.")
+                say("Локальный резерв удалён. Это не гарантирует стирания с SSD или из системных резервов.", "warning")
         self.refresh()
 
     def run(self):
         self.overview()
         actions = [self.show_keys, self.key_menu, self.new_key, self.profiles,
-                   self.config_menu, self.agent, self.files, self.search_settings, self.trash]
+                   self.config_menu, self.agent, self.files, self.search_settings, self.trash,
+                   self.learning_menu]
         labels = ["Все ключи и их привязки", "Управление выбранным ключом", "Создать ключ",
                   "Подключения из конфигов", "Просмотр и изменение SSH-конфига", "SSH-агент",
-                  "Все файлы папки .ssh", "Папки поиска и повторное сканирование", "Восстановление удалённых ключей"]
+                  "Все файлы папки .ssh", "Папки поиска и повторный поиск", "Восстановление удалённых ключей"]
+        groups = {1: "КЛЮЧИ SSH", 4: "ПОДКЛЮЧЕНИЯ", 7: "ОБСЛУЖИВАНИЕ", 10: "НАСТРОЙКИ"}
+        hints = {1: "ssh-keygen -l", 3: "ssh-keygen -t", 4: "~/.ssh/config", 6: "ssh-add -l"}
         while True:
-            choice = choose("ГЛАВНОЕ МЕНЮ", labels)
+            choice = choose("ГЛАВНОЕ МЕНЮ", [*labels, f"Обучающий режим ({self.mode})"],
+                            groups=groups, hints=hints, main=True)
             if choice is None:
                 return
             try:
                 actions[choice]()
             except (ManagerError, OSError, ValueError, subprocess.SubprocessError) as exc:
-                say("! " + str(exc))
+                say("! " + str(exc), "error")
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--no-color", action="store_true", help="Disable Graphite colours")
     parser.add_argument("--list", action="store_true", help="Read-only key inventory, no menu")
     parser.add_argument("--files", action="store_true", help="Read-only .ssh file overview")
     parser.add_argument("--search", action="append", default=[], metavar="DIRECTORY",
                         help="Additional search directory for this run")
     parser.add_argument("--home", type=Path, default=Path.home(), help="User home (also useful for isolated tests)")
     args = parser.parse_args(argv)
+    home = args.home.expanduser().absolute()
+    view = Display(home=Path.home(), palette=None if args.no_color else palette())
+    previous_display = display.set(view)
     try:
-        app = App(args.home.expanduser().absolute(), args.search)
+        app = App(home, args.search, interactive=not (args.list or args.files))
         if args.list:
             app.overview()
             app.show_keys()
@@ -1056,8 +1260,10 @@ def main(argv=None) -> int:
         say("\nВыход.")
         return 130
     except (ManagerError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        say("Ошибка: " + str(exc))
+        say("Ошибка: " + str(exc), "error")
         return 1
+    finally:
+        display.reset(previous_display)
 
 
 if __name__ == "__main__":

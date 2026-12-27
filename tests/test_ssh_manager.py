@@ -248,6 +248,154 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("shell", kwargs)
 
 
+class LearningTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.ssh = self.home / ".ssh"
+        self.ssh.mkdir()
+        self.settings = self.home / ".config" / "ssh-manager" / "settings.json"
+
+    def menu(self, *answers, flags=(), expected=0):
+        with mock.patch.object(manager, "ask", side_effect=answers), \
+             mock.patch.dict(os.environ, HOME=str(self.home)), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(manager.main(["--home", str(self.home), *flags]), expected)
+        return output.getvalue()
+
+    def test_default_and_cancel_leave_no_settings_or_key(self):
+        result = self.menu("3", "sample", "2", "private-note", "", "10", "", "0")
+        self.assertIn("10. Обучающий режим (3)", result)
+        self.assertIn("(ssh-keygen -t rsa -b 4096)", result)
+        command = "$ ssh-keygen -t rsa -b 4096 -f ~/.ssh/sample -C ‹комментарий›"
+        self.assertLess(result.index(command), result.index("Создать новый ключ?"))
+        self.assertNotIn("private-note", result)
+        self.assertNotIn("\033", result)
+        self.assertFalse(self.settings.exists())
+        self.assertEqual(list(self.ssh.iterdir()), [])
+
+    def test_switch_and_restart_preserve_legacy_settings(self):
+        initial = {"search_roots": [str(self.ssh)], "other": "retained"}
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text(json.dumps(initial))
+        self.assertIn("Обучающий режим (3)", self.menu("0"))
+        for mode in (1, 2, 4, 3):
+            with self.subTest(mode=mode):
+                tail = self.menu("10", str(mode), "0").rsplit("ГЛАВНОЕ МЕНЮ", 1)[1]
+                self.assertIn(f"Обучающий режим ({mode})", tail)
+                self.assertEqual(json.loads(self.settings.read_text()), dict(initial, learning_mode=mode))
+                result = self.menu("3", "sample", "1", "", "", "0")
+                self.assertIn(f"Обучающий режим ({mode})", result)
+                self.assertEqual("(ssh-keygen -t)" in result, mode >= 2)
+                self.assertEqual("$ ssh-keygen -t ed25519" in result, mode == 3)
+                self.assertEqual("во временной папке" in result, mode >= 3)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+    def test_search_settings_keep_mode_and_exclude_temporary_search(self):
+        self.menu("10", "2", "8", "1", str(self.ssh), "да", "0", flags=("--search", str(self.home)))
+        self.assertEqual(json.loads(self.settings.read_text()),
+                         {"learning_mode": 2, "search_roots": [str(self.ssh)]})
+        self.menu("8", "2", "1", "да", "0")
+        self.assertEqual(json.loads(self.settings.read_text()), {"learning_mode": 2, "search_roots": []})
+
+    def test_invalid_or_concurrently_edited_settings_are_preserved(self):
+        self.settings.parent.mkdir(parents=True)
+        for value in (False, 5, "3", None):
+            raw = json.dumps({"learning_mode": value})
+            self.settings.write_text(raw)
+            self.assertIn("learning_mode", self.menu(expected=1))
+            self.assertEqual(self.settings.read_text(), raw)
+        self.settings.write_text("{}")
+        app = manager.App(self.home)
+        self.settings.write_text('{"learning_mode": 2}')
+        with self.assertRaises(manager.ManagerError):
+            app.save_settings(learning_mode=4)
+        self.assertEqual(app.mode, 3)
+        self.assertEqual(json.loads(self.settings.read_text()), {"learning_mode": 2})
+
+    def test_cancel_agent_preview_never_calls_ssh_add(self):
+        key = manager.Key(self.ssh / "key one", self.ssh / "key one.pub")
+        inventory = manager.Inventory([key], [], manager.ConfigIndex(), [], [])
+        with mock.patch.object(manager, "scan", return_value=inventory), \
+             mock.patch.object(manager, "native") as native:
+            result = self.menu("2", "1", "7", "", "0")
+            self.assertLess(result.index("$ ssh-add ~/'.ssh/key one'"),
+                            result.index("Добавить выбранный ключ в текущий SSH-агент?"))
+            native.assert_not_called()
+            self.assertNotIn("✓ Ключ добавлен", result)
+            result = self.menu("2", "1", "8", "да", "0")
+            self.assertIn("$ ssh-add -d ~/'.ssh/key one.pub'", result)
+            native.assert_called_once_with(["ssh-add", "-d", str(key.public)], interactive=True)
+            self.assertIn("✓ Ключ убран", result)
+
+    def test_trace_reports_only_executed_commands_and_handles_failure(self):
+        self.menu("10", "4", "0")
+        with mock.patch.object(manager.shutil, "which", return_value="/bin/ssh-add"), \
+             mock.patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run:
+            result = self.menu("6", "0")
+            self.assertEqual(result.count("$ /bin/ssh-add -l"), 1)
+            self.assertIn("Код завершения 2", result)
+            self.assertIn("SSH-агент недоступен", result)
+            self.assertNotIn("✓ Код", result)
+            self.assertEqual(run.call_args.args[0], ["/bin/ssh-add", "-l"])
+            self.assertEqual(manager.display.get().mode, 1)
+
+    def test_trace_redacts_args_and_never_prints_streams(self):
+        previous_display = manager.display.set(manager.Display(self.home, 4))
+        self.addCleanup(manager.display.reset, previous_display)
+        args = ["ssh-keygen", "-c", "-C", "hidden-note", "-f", str(self.ssh / "example")]
+        editor = ["editor", "--option", "hidden-value", "config"]
+        completed = subprocess.CompletedProcess([], 0, "hidden-out", "hidden-err")
+        with mock.patch.object(manager.subprocess, "run", return_value=completed) as run, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            manager.run_command(args)
+            self.assertEqual(run.call_args.args[0][3], "hidden-note")
+            manager.run_command(editor, editor=True)
+            self.assertEqual(run.call_args.args[0][2], "hidden-value")
+            manager.run_command(["pbcopy"], input="hidden-input")
+            self.assertEqual(run.call_args.kwargs["input"], "hidden-input")
+        self.assertNotIn("hidden-", output.getvalue())
+        self.assertIn("ssh-keygen -c -C ‹комментарий› -f ~/.ssh/example", output.getvalue())
+        self.assertIn("editor ‹параметры скрыты› config", output.getvalue())
+        self.assertNotIn("hidden-", manager.command_text(["ssh-keygen", "-Nhidden-new", "-P", "hidden-old"]))
+
+    def test_no_color_disables_palette_in_menu(self):
+        with mock.patch.object(manager, "palette", return_value=0):
+            self.assertIn("\033[38;2;181;162;206m", self.menu("0"))
+            self.assertNotIn("\033", self.menu("0", flags=("--no-color",)))
+
+    def test_graphite_auto_detection_and_plain_output(self):
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=True), \
+             mock.patch.object(sys.stdout, "isatty", return_value=True):
+            self.assertEqual(manager.palette(), 1)
+            os.environ["TERM_PROGRAM"] = "Herdr"
+            self.assertEqual(manager.palette(), 0)
+            os.environ["TERM"] = "dumb"
+            self.assertIsNone(manager.palette())
+        previous_display = manager.display.set(manager.Display(self.home, 3, 0))
+        self.addCleanup(manager.display.reset, previous_display)
+        self.assertEqual(manager.colored("SSH", "group"), "\033[38;2;181;162;206mSSH\033[0m")
+        self.assertEqual(manager.colored("$ ssh-add", "command"), "\033[38;2;140;189;195m$ ssh-add\033[0m")
+        self.assertNotIn("\033[1m", manager.colored("\033[1m", "error"))
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH is required")
+    def test_startup_trace_and_read_only_cli(self):
+        self.menu("10", "4", "0")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                        "-f", str(self.ssh / "demo"), "-C", "dummy"], check=True)
+        before = self.settings.read_bytes()
+        result = self.menu("0")
+        self.assertEqual(result.count("ssh-keygen -l -E sha256 -f"), 2)
+        self.assertEqual(result.count("✓ Код завершения 0"), 2)
+        self.assertNotIn("dummy", result)
+        for flag in ("--list", "--files"):
+            result = self.menu(flags=(flag,))
+            self.assertNotIn("Код завершения", result)
+            self.assertNotIn("ГЛАВНОЕ МЕНЮ", result)
+        self.assertEqual(self.settings.read_bytes(), before)
+
+
 @unittest.skipUnless(os.name == "posix" and importlib.util.find_spec("readline"),
                      "A POSIX terminal and readline are required")
 class TerminalInputTests(unittest.TestCase):
@@ -271,10 +419,12 @@ class TerminalInputTests(unittest.TestCase):
             child = subprocess.Popen([sys.executable, "-u", "-c", program],
                                      stdin=slave, stdout=slave, stderr=slave, env=env)
             os.close(slave)
-            def read_until(marker):
+            def read_until(marker, then=b""):
                 output = bytearray()
                 deadline = time.monotonic() + 5
-                while marker not in output and time.monotonic() < deadline:
+                while time.monotonic() < deadline:
+                    if marker in output and then in output.partition(marker)[2]:
+                        break
                     if select.select([master], [], [], .1)[0]:
                         try:
                             chunk = os.read(master, 65536)
@@ -284,10 +434,14 @@ class TerminalInputTests(unittest.TestCase):
                             break
                         output.extend(chunk)
                 self.assertIn(marker, output, bytes(output))
+                self.assertIn(then, output.partition(marker)[2])
                 return output.decode("utf-8", errors="replace")
             try:
                 for prompt, payload in steps:
-                    read_until(prompt.encode("utf-8"))
+                    if isinstance(prompt, tuple):
+                        read_until(*(item.encode("utf-8") for item in prompt))
+                    else:
+                        read_until(prompt.encode("utf-8"))
                     os.write(master, payload)
                 output = read_until(b"INPUT_DONE")
                 child.wait(timeout=5)
@@ -315,6 +469,14 @@ class TerminalInputTests(unittest.TestCase):
         value = self.terminal_result("m['ask']('Text')", [
             ("Text › ", "github.coьm".encode("utf-8") + b"\x1b[D\x1b[D\x1b[3~\r")])
         self.assertEqual(value, "github.com")
+
+    def test_arrow_up_opens_learning_menu_and_saves_choice(self):
+        result = self.terminal_result(
+            "[m['main']([]), m['App'](m['Path'].home()).mode]", [
+                ("Выбор › ", b"\x1b[A\r"),
+                (("Фактические команды", "Выбор › "), b"2\r"),
+                (("Обучающий режим (2)", "Выбор › "), b"0\r")])
+        self.assertEqual(result, [0, 2])
 
     def test_menu_and_prompt_handle_mode_transitions(self):
         value = self.terminal_result(

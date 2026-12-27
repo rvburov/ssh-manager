@@ -11,8 +11,36 @@ python3 ssh-manager.py
 ~~~
 
 Use arrow keys or numbers to select a menu item. Enter without a selection returns
-to the previous menu. Every file-changing operation shows its target and asks for
-confirmation. OpenSSH asks for passphrases directly in the terminal.
+to the previous menu. The menu asks for confirmation before changing keys
+or connection profiles. OpenSSH prompts for passphrases directly in the terminal.
+
+## Learning mode
+
+Use **10. Обучающий режим** to see or change the current mode. Selecting a
+different mode saves it immediately on this machine. Enter without a selection
+keeps the existing setting.
+
+1. Off. The menu still shows confirmations and results.
+2. Short command or path hints in menus.
+3. Menu hints and step-by-step previews, the default. For example, adding an
+   identity shows `$ ssh-add ~/.ssh/demo` before asking for confirmation.
+4. Actual external commands and exit codes, including fingerprint checks during
+   discovery. Exit code 0 indicates success.
+
+For key creation, mode 3 illustrates the command with the requested filename.
+Mode 4 shows the temporary filename passed to OpenSSH. Python then installs the
+pair without overwriting existing files. Python file operations are explained
+in plain language. The read-only `--list` and `--files` options skip lessons.
+
+The command display masks key comments and editor options. It does not record
+command history, passphrases or clipboard input. File paths, normal OpenSSH
+output, key details and config views can still be sensitive. Review the screen
+before sharing it.
+
+Graphite colours are automatic in supported terminals. Use `--no-color` to
+disable them. Redirected output is plain text.
+
+## Operations
 
 The menu supports these operations.
 
@@ -53,7 +81,7 @@ keys available only through an agent or smart card are not local private files.
 
 User data stays outside the checkout.
 
-- ~/.config/ssh-manager/settings.json stores additional search paths.
+- ~/.config/ssh-manager/settings.json stores the learning mode and additional search paths.
 - ~/.ssh/ssh-manager-backups holds config backups and source-path records.
 - ~/.ssh/ssh-manager-trash holds removed key files until restored or purged.
 - Keys stay in their original locations unless an operation explicitly moves them.
